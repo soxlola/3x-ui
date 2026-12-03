@@ -8,6 +8,7 @@ import (
 	"os"
 	"path"
 	"reflect"
+	"slices"
 	"strings"
 	"time"
 
@@ -51,6 +52,7 @@ func migrationModels() []any {
 		&model.ClientHwid{},
 		&model.ClientExternalLink{},
 		&model.ClientGroup{},
+		&model.HostGroupClientGroup{},
 		&model.InboundFallback{},
 		&model.Host{},
 		&model.HostTombstone{},
@@ -58,9 +60,13 @@ func migrationModels() []any {
 		&model.NodeClientIp{},
 		&model.ClientGlobalTraffic{},
 		&model.NodePendingReset{},
+		&model.NodePendingClientDelete{},
 		&model.OutboundSubscription{},
 		&model.SubBalancer{},
 		&model.TuicTrafficReceipt{},
+		&model.XrayTrafficReceipt{},
+		&model.ClientTrafficWindow{},
+		&model.ClientChangeLog{},
 	}
 }
 
@@ -221,6 +227,16 @@ func copyTable(src, dst *gorm.DB, mdl any) (int, error) {
 	}
 	order := strings.Join(stmt.Schema.PrimaryFieldDBNames, ", ")
 	table := stmt.Schema.Table
+	if _, optional := mdl.(*model.NodePendingClientDelete); optional {
+		// Backups predating the outbox have no pending deletes to copy.
+		tables, err := src.Migrator().GetTables()
+		if err != nil {
+			return 0, err
+		}
+		if !slices.Contains(tables, table) {
+			return 0, nil
+		}
+	}
 	columns := stmt.Schema.DBNames
 
 	ctx := context.Background()

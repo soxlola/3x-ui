@@ -19,6 +19,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/mhsanaei/3x-ui/v3/internal/config"
@@ -36,7 +37,14 @@ import (
 	"gorm.io/gorm/logger"
 )
 
-var db *gorm.DB
+var (
+	db                   *gorm.DB
+	publishedDB          atomic.Pointer[gorm.DB]
+	connectionGeneration atomic.Uint64
+)
+
+// ConnectionGeneration invalidates read histories when InitDB replaces the database pool.
+func ConnectionGeneration() uint64 { return connectionGeneration.Load() }
 
 var backupSQLiteTimeout = 2 * time.Minute
 
@@ -46,13 +54,11 @@ const (
 )
 
 func IsPostgres() bool {
-	if db == nil {
-		return config.GetDBKind() == "postgres"
-	}
-	return db.Name() == "postgres"
+	return config.GetDBKind() == DialectPostgres
 }
 
 func Dialect() string {
+	db := GetDB()
 	if db == nil {
 		return ""
 	}
@@ -77,6 +83,7 @@ func allModels() []any {
 		&model.ClientHwid{},
 		&model.ClientExternalLink{},
 		&model.ClientGroup{},
+		&model.HostGroupClientGroup{},
 		&model.InboundFallback{},
 		&model.Host{},
 		&model.HostTombstone{},
@@ -84,9 +91,13 @@ func allModels() []any {
 		&model.NodeClientIp{},
 		&model.ClientGlobalTraffic{},
 		&model.NodePendingReset{},
+		&model.NodePendingClientDelete{},
 		&model.OutboundSubscription{},
 		&model.SubBalancer{},
 		&model.TuicTrafficReceipt{},
+		&model.XrayTrafficReceipt{},
+		&model.ClientTrafficWindow{},
+		&model.ClientChangeLog{},
 	}
 }
 
@@ -114,6 +125,31 @@ func migrateInboundExcludeFromSubColumn() error {
 	return migrator.AddColumn(&model.Inbound{}, "ExcludeFromSub")
 }
 
+func migrateInboundPreserveClientTrafficColumn(tx *gorm.DB) error {
+	migrator := tx.Migrator()
+	if !migrator.HasTable(&model.Inbound{}) || migrator.HasColumn(&model.Inbound{}, "preserve_client_traffic") {
+		return nil
+	}
+	return migrator.AddColumn(&model.Inbound{}, "PreserveClientTraffic")
+}
+
+func migrateNodeClientTrafficDippedWhileFrozenColumn(tx *gorm.DB) error {
+	migrator := tx.Migrator()
+	if !migrator.HasTable(&model.NodeClientTraffic{}) || migrator.HasColumn(&model.NodeClientTraffic{}, "dipped_while_frozen") {
+		return nil
+	}
+	return migrator.AddColumn(&model.NodeClientTraffic{}, "DippedWhileFrozen")
+}
+
+// Existing nodes start with NULL telemetry until their next successful heartbeat.
+func migrateNodeTelemetryColumn(tx *gorm.DB) error {
+	migrator := tx.Migrator()
+	if !migrator.HasTable(&model.Node{}) || migrator.HasColumn(&model.Node{}, "telemetry") {
+		return nil
+	}
+	return migrator.AddColumn(&model.Node{}, "Telemetry")
+}
+
 func migrateClientKeepAliveRangeColumn() error {
 	migrator := db.Migrator()
 	if !migrator.HasTable(&model.ClientRecord{}) || migrator.HasColumn(&model.ClientRecord{}, "wg_keep_alive_range") {
@@ -123,6 +159,9 @@ func migrateClientKeepAliveRangeColumn() error {
 }
 
 func initModels() error {
+	if err := dropSnapshotRevisionTriggers(db); err != nil {
+		return err
+	}
 	if err := migrateClientKeepAliveRangeColumn(); err != nil {
 		return err
 	}
@@ -133,6 +172,15 @@ func initModels() error {
 		return err
 	}
 	if err := migrateInboundExcludeFromSubColumn(); err != nil {
+		return err
+	}
+	if err := migrateInboundPreserveClientTrafficColumn(db); err != nil {
+		return err
+	}
+	if err := migrateNodeClientTrafficDippedWhileFrozenColumn(db); err != nil {
+		return err
+	}
+	if err := migrateNodeTelemetryColumn(db); err != nil {
 		return err
 	}
 	models := allModels()
@@ -221,7 +269,7 @@ func initModels() error {
 			return err
 		}
 	}
-	return nil
+	return migrateSnapshotRevisions(db)
 }
 
 func postgresModelSettled(mdl any) bool {
@@ -1757,6 +1805,13 @@ func runSeeders(isUsersEmpty bool) error {
 		return err
 	}
 
+	if err := EnsureClientGroupRows(); err != nil {
+		return err
+	}
+	if err := PruneHostGroupClientGroups(); err != nil {
+		return err
+	}
+
 	// Self-gated on the "MtprotoSecretsToClients" row.
 	if err := seedMtprotoSecretsToClients(); err != nil {
 		return err
@@ -1827,6 +1882,11 @@ func resetIpLimitsWithoutFail2ban() error {
 	}
 	if slices.Contains(history, "ResetIpLimitNoFail2ban") {
 		return nil
+	}
+
+	// An explicit enforcement choice can change independently of client limits.
+	if _, configured := os.LookupEnv("XUI_ENABLE_FAIL2BAN"); configured {
+		return db.Create(&model.HistoryOfSeeders{SeederName: "ResetIpLimitNoFail2ban"}).Error
 	}
 
 	state, probeErr := fail2banEnforcementState()
@@ -3435,6 +3495,13 @@ func isTableEmpty(tableName string) (bool, error) {
 }
 
 func InitDB(dbPath string) error {
+	return InitDBBeforePublish(dbPath, nil)
+}
+
+// InitDBBeforePublish initializes a replacement pool and runs finish before
+// making it visible to requests and jobs. If finish fails, the initialized
+// pool is still published so the panel can report the error and recover.
+func InitDBBeforePublish(dbPath string, finish func(*gorm.DB) error) error {
 	var gormLogger logger.Interface
 	if config.IsDebug() {
 		gormLogger = logger.New(
@@ -3537,7 +3604,16 @@ func InitDB(dbPath string) error {
 			return err
 		}
 	}
-	return runSeeders(isUsersEmpty)
+	if err := runSeeders(isUsersEmpty); err != nil {
+		return err
+	}
+	var finishErr error
+	if finish != nil {
+		finishErr = finish(db)
+	}
+	publishedDB.Store(db)
+	connectionGeneration.Add(1)
+	return finishErr
 }
 
 func normalizeApiTokenCreatedAtSeconds() error {
@@ -3669,7 +3745,7 @@ func CloseDB() error {
 }
 
 func GetDB() *gorm.DB {
-	return db
+	return publishedDB.Load()
 }
 
 func IsNotFound(err error) bool {
@@ -3765,6 +3841,29 @@ func BackupSQLite(dstPath string) (err error) {
 			}
 		})
 	})
+}
+
+// ReadSQLiteInboundsAndSettings reads a panel database file that is not the live one,
+// so a restore can be judged before it replaces anything.
+func ReadSQLiteInboundsAndSettings(dbPath string) ([]*model.Inbound, []model.Setting, error) {
+	gdb, err := gorm.Open(sqlite.Open(dbPath), &gorm.Config{Logger: logger.Discard})
+	if err != nil {
+		return nil, nil, err
+	}
+	sqlDB, err := gdb.DB()
+	if err != nil {
+		return nil, nil, err
+	}
+	defer sqlDB.Close()
+	var inbounds []*model.Inbound
+	if err := gdb.Order("id").Find(&inbounds).Error; err != nil {
+		return nil, nil, err
+	}
+	var settings []model.Setting
+	if err := gdb.Find(&settings).Error; err != nil {
+		return nil, nil, err
+	}
+	return inbounds, settings, nil
 }
 
 func ValidateSQLiteDB(dbPath string) error {

@@ -52,7 +52,7 @@ import (
 	"github.com/shirou/gopsutil/v4/host"
 	"github.com/shirou/gopsutil/v4/load"
 	"github.com/shirou/gopsutil/v4/mem"
-	"github.com/shirou/gopsutil/v4/net"
+	"gorm.io/gorm"
 )
 
 // ProcessState represents the current state of a system process.
@@ -68,8 +68,11 @@ const (
 // Status represents comprehensive system and application status information.
 // It includes CPU, memory, disk, network statistics, and Xray process status.
 type Status struct {
-	ResourceScope      string   `json:"resourceScope,omitempty"`
-	UnavailableMetrics []string `json:"unavailableMetrics,omitempty"`
+	NetworkInterface     *NetworkTrafficSelection `json:"networkInterface,omitempty"`
+	networkTrafficSample *networkTrafficSample    `json:"-"`
+	ResourceScope        string                   `json:"resourceScope,omitempty"`
+	UnavailableMetrics   []string                 `json:"unavailableMetrics,omitempty"`
+	SampleAgeMillis      *int64                   `json:"sampleAgeMillis,omitempty" example:"125"`
 
 	T           time.Time `json:"-"`
 	Cpu         float64   `json:"cpu"`
@@ -77,8 +80,9 @@ type Status struct {
 	LogicalPro  int       `json:"logicalPro"`
 	CpuSpeedMhz float64   `json:"cpuSpeedMhz"`
 	Mem         struct {
-		Current uint64 `json:"current"`
-		Total   uint64 `json:"total"`
+		Current   uint64  `json:"current"`
+		Total     uint64  `json:"total"`
+		Available *uint64 `json:"available,omitempty"`
 	} `json:"mem"`
 	Swap struct {
 		Current uint64 `json:"current"`
@@ -148,7 +152,8 @@ type Release struct {
 // ServerService provides business logic for server monitoring and management.
 // It handles system status collection, IP detection, and application statistics.
 type ServerService struct {
-	lxcMetrics sys.LXCReader
+	networkTrafficReader *networkTrafficReader
+	lxcMetrics           sys.LXCReader
 
 	xrayService        XrayService
 	inboundService     InboundService
@@ -157,6 +162,10 @@ type ServerService struct {
 	cachedIPv6         string
 	nextIPv4Lookup     time.Time
 	nextIPv6Lookup     time.Time
+	ipv4OKAt           time.Time
+	ipv6OKAt           time.Time
+	ipv4Fixed          bool
+	ipv6Fixed          bool
 	ipv6RetryInterval  time.Duration
 	publicIPLookupDone chan struct{}
 	mu                 sync.Mutex
@@ -195,6 +204,7 @@ const xrayVersionsCacheTTL = 15 * time.Minute
 // frontend's bucket selector self-documenting.
 var allowedHistoryBuckets = map[int]bool{
 	2:     true, // 2m
+	5:     true, // 5m
 	30:    true, // 30m
 	60:    true, // 1h
 	180:   true, // 3h
@@ -379,6 +389,18 @@ func (s *ServerService) AggregateSystemMetric(metric string, bucketSeconds int, 
 	return systemMetrics.aggregate(s.systemMetricKey(metric), bucketSeconds, maxPoints)
 }
 
+// AggregateOverviewHistory returns the metric series used by the overview in
+// one response. Each series is capped at maxPoints, keeping dashboard refreshes
+// compact even when the selected range spans several hours.
+func (s *ServerService) AggregateOverviewHistory(bucketSeconds int, maxPoints int) map[string][]map[string]any {
+	metrics := []string{"cpu", "mem", "swap", "diskUsage", "netUp", "netDown", "tcpCount", "udpCount"}
+	out := make(map[string][]map[string]any, len(metrics))
+	for _, metric := range metrics {
+		out[metric] = s.AggregateSystemMetric(metric, bucketSeconds, maxPoints)
+	}
+	return out
+}
+
 type LogEntry struct {
 	DateTime    time.Time `json:"DateTime" example:"2025-01-01T12:00:00Z"`
 	FromAddress string    `json:"FromAddress" example:"192.0.2.10:54321"`
@@ -467,6 +489,60 @@ const (
 	publicIPRetryInterval   = time.Minute
 )
 
+// publicIPNever is the deadline of a lookup that must not run again.
+var publicIPNever = time.Date(9999, 1, 1, 0, 0, 0, 0, time.UTC)
+
+type publicIPSettings struct {
+	refresh   time.Duration // 0: keep the first successful answer
+	ipv6      bool
+	override4 string
+	override6 string
+}
+
+// publicIPSettingsSource is a variable so tests can run without a database.
+var publicIPSettingsSource = func(s *ServerService) publicIPSettings {
+	p := publicIPSettings{refresh: publicIPRefreshInterval, ipv6: true}
+	if m, err := s.settingService.GetPublicIpRefreshMinutes(); err != nil {
+		logger.Warning("get public IP refresh interval failed:", err)
+	} else {
+		p.refresh = time.Duration(m) * time.Minute
+	}
+	if v, err := s.settingService.GetPublicIpv6Detect(); err != nil {
+		logger.Warning("get public IPv6 detection failed:", err)
+	} else {
+		p.ipv6 = v
+	}
+	if v, err := s.settingService.GetPublicIpv4Override(); err == nil {
+		p.override4 = strings.TrimSpace(v)
+	}
+	if v, err := s.settingService.GetPublicIpv6Override(); err == nil {
+		p.override6 = strings.TrimSpace(v)
+	}
+	return p
+}
+
+// publicIPDeadline is when a successful answer obtained at okAt goes stale.
+func publicIPDeadline(okAt time.Time, refresh time.Duration) time.Time {
+	if refresh == 0 {
+		return publicIPNever
+	}
+	return okAt.Add(refresh)
+}
+
+// settlePublicIP makes one family follow the settings: a fixed value pins it
+// and stops lookups; a changed interval re-times the last success.
+func settlePublicIP(fixed string, pinned *bool, cached *string, next, okAt *time.Time, refresh time.Duration) {
+	switch {
+	case fixed != "":
+		*cached, *next, *pinned = fixed, publicIPNever, true
+	case *pinned:
+		// okAt is zeroed so a pre-pin success cannot re-time the next tick.
+		*cached, *next, *pinned, *okAt = "", time.Time{}, false, time.Time{}
+	case !okAt.IsZero():
+		*next = publicIPDeadline(*okAt, refresh)
+	}
+}
+
 // resolvePublicIPs waits for the initial lookup so cold backups can use it.
 // Warm callers use cached addresses while a refresh runs in the background.
 func (s *ServerService) resolvePublicIPs() {
@@ -477,9 +553,9 @@ func (s *ServerService) resolvePublicIPs() {
 }
 
 // refreshedPublicIP retains a known address through temporary lookup failures.
-func refreshedPublicIP(cached, fetched string, now time.Time) (string, time.Time) {
+func refreshedPublicIP(cached, fetched string, now time.Time, refresh time.Duration) (string, time.Time) {
 	if fetched != "" && fetched != "N/A" {
-		return fetched, now.Add(publicIPRefreshInterval)
+		return fetched, publicIPDeadline(now, refresh)
 	}
 	if cached == "" {
 		cached = "N/A"
@@ -500,6 +576,14 @@ func nextPublicIPv6RetryInterval(previous time.Duration) time.Duration {
 	}
 }
 
+// lookupOKAt is the zero time for a failed lookup, so only successes re-time.
+func lookupOKAt(fetched string, now time.Time) time.Time {
+	if fetched == "" || fetched == "N/A" {
+		return time.Time{}
+	}
+	return now
+}
+
 // firstPublicIP returns the first service that answers, or "N/A" when every
 // one of them fails.
 func firstPublicIP(services []string) string {
@@ -516,7 +600,14 @@ func firstPublicIP(services []string) string {
 // resolvePublicIPsInBackground shares one lookup without blocking status samples.
 // Each address family has its own deadline; cached values stay readable.
 func (s *ServerService) resolvePublicIPsInBackground() <-chan struct{} {
+	p := publicIPSettingsSource(s)
+	fixed6 := p.override6
+	if fixed6 == "" && !p.ipv6 {
+		fixed6 = "N/A"
+	}
 	s.mu.Lock()
+	settlePublicIP(p.override4, &s.ipv4Fixed, &s.cachedIPv4, &s.nextIPv4Lookup, &s.ipv4OKAt, p.refresh)
+	settlePublicIP(fixed6, &s.ipv6Fixed, &s.cachedIPv6, &s.nextIPv6Lookup, &s.ipv6OKAt, p.refresh)
 	if done := s.publicIPLookupDone; done != nil {
 		s.mu.Unlock()
 		return done
@@ -544,11 +635,13 @@ func (s *ServerService) resolvePublicIPsInBackground() <-chan struct{} {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		now := time.Now()
-		if wantIPv4 {
-			s.cachedIPv4, s.nextIPv4Lookup = refreshedPublicIP(s.cachedIPv4, ipv4, now)
+		if wantIPv4 && !s.ipv4Fixed {
+			s.cachedIPv4, s.nextIPv4Lookup = refreshedPublicIP(s.cachedIPv4, ipv4, now, p.refresh)
+			s.ipv4OKAt = lookupOKAt(ipv4, now)
 		}
-		if wantIPv6 {
-			s.cachedIPv6, s.nextIPv6Lookup = refreshedPublicIP(s.cachedIPv6, ipv6, now)
+		if wantIPv6 && !s.ipv6Fixed {
+			s.cachedIPv6, s.nextIPv6Lookup = refreshedPublicIP(s.cachedIPv6, ipv6, now, p.refresh)
+			s.ipv6OKAt = lookupOKAt(ipv6, now)
 			if ipv6 != "" && ipv6 != "N/A" {
 				s.ipv6RetryInterval = 0
 			} else {
@@ -585,6 +678,7 @@ func (s *ServerService) GetStatus(lastStatus *Status) *Status {
 		util, err := s.sampleCPUUtilization()
 		if err != nil {
 			logger.Warning("get cpu percent failed:", err)
+			status.UnavailableMetrics = append(status.UnavailableMetrics, "cpu")
 		} else {
 			status.Cpu = util
 		}
@@ -626,6 +720,7 @@ func (s *ServerService) GetStatus(lastStatus *Status) *Status {
 		upTime, err := host.Uptime()
 		if err != nil {
 			logger.Warning("get uptime failed:", err)
+			status.UnavailableMetrics = append(status.UnavailableMetrics, "uptime")
 		} else {
 			status.Uptime = upTime
 		}
@@ -638,6 +733,7 @@ func (s *ServerService) GetStatus(lastStatus *Status) *Status {
 	} else {
 		status.Mem.Current = memInfo.Used
 		status.Mem.Total = memInfo.Total
+		status.Mem.Available = new(memInfo.Available)
 	}
 
 	if scoped == nil {
@@ -687,56 +783,23 @@ func (s *ServerService) GetStatus(lastStatus *Status) *Status {
 	avgState, err := load.Avg()
 	if err != nil {
 		logger.Warning("get load avg failed:", err)
-	} else {
+	} else if validNodeLoad(avgState.Load1) && validNodeLoad(avgState.Load5) && validNodeLoad(avgState.Load15) {
 		status.Loads = []float64{avgState.Load1, avgState.Load5, avgState.Load15}
 	}
 
-	// Network stats
-	ioStats, err := net.IOCounters(true)
-	if err != nil {
-		logger.Warning("get io counters failed:", err)
-	} else {
-		var totalSent, totalRecv, totalPktSent, totalPktRecv uint64
-		for _, iface := range ioStats {
-			name := strings.ToLower(iface.Name)
-			if isVirtualInterface(name) {
-				continue
-			}
-			totalSent += iface.BytesSent
-			totalRecv += iface.BytesRecv
-			totalPktSent += iface.PacketsSent
-			totalPktRecv += iface.PacketsRecv
-		}
-		status.NetTraffic.Sent = totalSent
-		status.NetTraffic.Recv = totalRecv
-		status.NetTraffic.PktSent = totalPktSent
-		status.NetTraffic.PktRecv = totalPktRecv
-
-		if lastStatus != nil {
-			duration := now.Sub(lastStatus.T)
-			seconds := float64(duration) / float64(time.Second)
-			up := uint64(float64(status.NetTraffic.Sent-lastStatus.NetTraffic.Sent) / seconds)
-			down := uint64(float64(status.NetTraffic.Recv-lastStatus.NetTraffic.Recv) / seconds)
-			status.NetIO.Up = up
-			status.NetIO.Down = down
-			if seconds > 0 && status.NetTraffic.PktSent >= lastStatus.NetTraffic.PktSent {
-				status.NetIO.PktUp = uint64(float64(status.NetTraffic.PktSent-lastStatus.NetTraffic.PktSent) / seconds)
-			}
-			if seconds > 0 && status.NetTraffic.PktRecv >= lastStatus.NetTraffic.PktRecv {
-				status.NetIO.PktDown = uint64(float64(status.NetTraffic.PktRecv-lastStatus.NetTraffic.PktRecv) / seconds)
-			}
-		}
-	}
+	s.collectNetworkTraffic(status, lastStatus)
 
 	// TCP/UDP connections
 	status.TcpCount, err = sys.GetTCPCount()
 	if err != nil {
 		logger.Warning("get tcp connections failed:", err)
+		status.UnavailableMetrics = append(status.UnavailableMetrics, "tcpCount")
 	}
 
 	status.UdpCount, err = sys.GetUDPCount()
 	if err != nil {
 		logger.Warning("get udp connections failed:", err)
+		status.UnavailableMetrics = append(status.UnavailableMetrics, "udpCount")
 	}
 
 	s.resolvePublicIPsInBackground()
@@ -814,15 +877,15 @@ func (s *ServerService) AppendStatusSample(t time.Time, status *Status) {
 	} else {
 		appendScopedMetric(status, "swap", t, 0)
 	}
-	systemMetrics.append("netUp", t, float64(status.NetIO.Up))
-	systemMetrics.append("netDown", t, float64(status.NetIO.Down))
+	appendScopedMetric(status, "netUp", t, float64(status.NetIO.Up))
+	appendScopedMetric(status, "netDown", t, float64(status.NetIO.Down))
 	systemMetrics.append("diskRead", t, float64(status.DiskIO.Read))
 	systemMetrics.append("diskWrite", t, float64(status.DiskIO.Write))
 	if status.Disk.Total > 0 {
 		systemMetrics.append("diskUsage", t, float64(status.Disk.Current)*100.0/float64(status.Disk.Total))
 	}
-	systemMetrics.append("pktUp", t, float64(status.NetIO.PktUp))
-	systemMetrics.append("pktDown", t, float64(status.NetIO.PktDown))
+	appendScopedMetric(status, "pktUp", t, float64(status.NetIO.PktUp))
+	appendScopedMetric(status, "pktDown", t, float64(status.NetIO.PktDown))
 	systemMetrics.append("tcpCount", t, float64(status.TcpCount))
 	systemMetrics.append("udpCount", t, float64(status.UdpCount))
 	online := 0
@@ -974,7 +1037,11 @@ func (s *ServerService) GetXrayVersions() ([]string, error) {
 }
 
 func (s *ServerService) StopXrayService() error {
-	err := s.xrayService.StopXray()
+	return s.stopXrayService(XrayOriginManual)
+}
+
+func (s *ServerService) stopXrayService(origin XrayOrigin) error {
+	err := s.xrayService.StopXrayFrom(origin)
 	if err != nil {
 		logger.Error("stop xray failed:", err)
 		return err
@@ -983,7 +1050,11 @@ func (s *ServerService) StopXrayService() error {
 }
 
 func (s *ServerService) RestartXrayService() error {
-	err := s.xrayService.RestartXray(true)
+	return s.restartXrayService(XrayOriginManual)
+}
+
+func (s *ServerService) restartXrayService(origin XrayOrigin) error {
+	err := s.xrayService.RestartXrayFrom(true, origin)
 	if err != nil {
 		logger.Error("start xray failed:", err)
 		return err
@@ -1216,7 +1287,7 @@ func (s *ServerService) UpdateXray(version string) error {
 
 	if runtime.GOOS == "windows" {
 		// Windows cannot replace a running executable.
-		if err := s.StopXrayService(); err != nil {
+		if err := s.stopXrayService(XrayOriginBinaryUpdate); err != nil {
 			logger.Warning("failed to stop xray before update:", err)
 		}
 		_ = os.Remove(target)
@@ -1225,7 +1296,7 @@ func (s *ServerService) UpdateXray(version string) error {
 		return err
 	}
 
-	if err := s.xrayService.RestartXray(true); err != nil {
+	if err := s.xrayService.RestartXrayFrom(true, XrayOriginBinaryUpdate); err != nil {
 		logger.Error("start xray failed:", err)
 		return fmt.Errorf("xray %s is installed, but the restart failed: %w", version, err)
 	}
@@ -1780,6 +1851,7 @@ var hostBoundSettingKeys = []string{
 	"webListen", "webDomain", "webPort", "webCertFile", "webKeyFile", "webBasePath",
 	"subListen", "subDomain", "subPort", "subCertFile", "subKeyFile", "subURI", "subJsonURI",
 	"secret", "panelGuid",
+	"networkTrafficMode", "networkTrafficInterface",
 	"nodeMtlsCaCertPem", "nodeMtlsCaKeyPem", "nodeMtlsClientCertPem",
 	"nodeMtlsClientKeyPem", "nodeMtlsClientCertSha256", "nodeMtlsClientCAPem",
 }
@@ -1817,14 +1889,13 @@ func captureHostBoundSettings() hostBoundSnapshot {
 }
 
 func restoreHostBoundSettings(snap hostBoundSnapshot) {
-	if !snap.taken {
+	restoreHostBoundSettingsOn(database.GetDB(), snap)
+}
+
+func restoreHostBoundSettingsOn(db *gorm.DB, snap hostBoundSnapshot) {
+	if !snap.taken || db == nil {
 		return
 	}
-	db := database.GetDB()
-	if db == nil {
-		return
-	}
-	settingSvc := &SettingService{}
 	for _, key := range hostBoundSettingKeys {
 		if _, had := snap.present[key]; !had {
 			// Absent because it is minted on demand, not because a default applied:
@@ -1839,7 +1910,7 @@ func restoreHostBoundSettings(snap hostBoundSnapshot) {
 		}
 		// saveSetting rather than Assign(struct): GORM drops zero-valued fields from
 		// the assignment map, so an empty local value never overwrote the import.
-		if err := settingSvc.saveSetting(key, snap.values[key]); err != nil {
+		if err := saveSettingOn(db, key, snap.values[key]); err != nil {
 			logger.Warningf("Import: could not restore setting %q for this machine: %v", key, err)
 		}
 	}
@@ -1897,21 +1968,24 @@ func (s *ServerService) ImportDB(file multipart.File, keepHostSettings bool) err
 		return common.NewErrorf("This file cannot be imported: %v", err)
 	}
 
+	var keptSettings hostBoundSnapshot
+	if keepHostSettings {
+		keptSettings = captureHostBoundSettings()
+	}
+	if err = checkSQLiteRestoreListeners(tempPath, keptSettings); err != nil {
+		return err
+	}
+
 	xrayStopped := true
 	defer func() {
 		if xrayStopped {
-			if errR := s.RestartXrayService(); errR != nil {
+			if errR := s.restartXrayService(XrayOriginDatabaseRestore); errR != nil {
 				logger.Warningf("Failed to restart Xray after DB import error: %v", errR)
 			}
 		}
 	}()
-	if errStop := s.StopXrayService(); errStop != nil {
+	if errStop := s.stopXrayService(XrayOriginDatabaseRestore); errStop != nil {
 		logger.Warningf("Failed to stop Xray before DB import: %v", errStop)
-	}
-
-	var keptSettings hostBoundSnapshot
-	if keepHostSettings {
-		keptSettings = captureHostBoundSettings()
 	}
 
 	if errClose := database.CloseDB(); errClose != nil {
@@ -1971,10 +2045,12 @@ func (s *ServerService) ImportDB(file multipart.File, keepHostSettings bool) err
 
 	restoreHostBoundSettings(keptSettings)
 
-	s.inboundService.MigrateDB()
+	if err := s.inboundService.MigrateDB(); err != nil {
+		return common.NewErrorf("Imported DB but inbound migration failed: %v; the previous database was kept at %s", err, fallbackPath)
+	}
 
 	xrayStopped = false
-	if err = s.RestartXrayService(); err != nil {
+	if err = s.restartXrayService(XrayOriginDatabaseRestore); err != nil {
 		return common.NewErrorf("Imported DB but failed to start Xray: %v; the previous database was kept at %s", err, fallbackPath)
 	}
 
@@ -2021,6 +2097,10 @@ func pgConnEnv(dsn string) (env []string, dbname string, err error) {
 	return env, dbname, nil
 }
 
+// pgDumpTimeout bounds one pg_dump run: a server that stops answering would hang the
+// download and, through SkipIfStillRunning, silently skip every later scheduled backup.
+var pgDumpTimeout = time.Hour
+
 func (s *ServerService) exportPostgresDB() ([]byte, error) {
 	bin, err := exec.LookPath("pg_dump")
 	if err != nil {
@@ -2030,12 +2110,19 @@ func (s *ServerService) exportPostgresDB() ([]byte, error) {
 	if err != nil {
 		return nil, common.NewErrorf("invalid PostgreSQL DSN: %v", err)
 	}
-	cmd := exec.CommandContext(context.Background(), bin, "--format=custom", "--no-owner", "--no-privileges", "--dbname", dbname)
+	ctx, cancel := context.WithTimeout(context.Background(), pgDumpTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, bin, "--format=custom", "--no-owner", "--no-privileges", "--dbname", dbname)
 	cmd.Env = env
+	// Stop waiting for the output pipes shortly after pg_dump is killed.
+	cmd.WaitDelay = 10 * time.Second
 	var out, stderr bytes.Buffer
 	cmd.Stdout = &out
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
+		if ctx.Err() != nil {
+			return nil, common.NewErrorf("pg_dump did not finish within %s; check that the PostgreSQL server is responding", pgDumpTimeout)
+		}
 		return nil, common.NewErrorf("pg_dump failed: %v: %s", err, strings.TrimSpace(stderr.String()))
 	}
 	return out.Bytes(), nil
@@ -2125,7 +2212,12 @@ func sniffUploadKind(file multipart.File) (int, error) {
 	return sniffImportKind(header[:n]), nil
 }
 
+var postgresImportMu sync.Mutex
+
 func (s *ServerService) importPostgresDB(file multipart.File, keepHostSettings bool) error {
+	postgresImportMu.Lock()
+	defer postgresImportMu.Unlock()
+
 	kind, err := sniffUploadKind(file)
 	if err != nil {
 		return common.NewErrorf("Error reading uploaded file: %v", err)
@@ -2140,6 +2232,33 @@ func (s *ServerService) importPostgresDB(file multipart.File, keepHostSettings b
 	default:
 		return common.NewError("Invalid file: expected a PostgreSQL custom-format dump (.dump) from this panel's Back Up, a SQLite database (.db), or a SQLite migration dump")
 	}
+}
+
+func (s *ServerService) reopenPostgresAfterImport(imported bool, keptSettings hostBoundSnapshot) error {
+	var migrationErr error
+	err := database.InitDBBeforePublish(config.GetDBPath(), func(db *gorm.DB) error {
+		if !imported {
+			return nil
+		}
+		restoreHostBoundSettingsOn(db, keptSettings)
+		// Jobs and requests still see the closed pool. Another process may
+		// briefly hold locks, so retry only lock acquisition, before any writes.
+		deadline := time.Now().Add(10 * time.Second)
+		for {
+			migrationErr = s.inboundService.migrateDB(db)
+			if !errors.Is(migrationErr, errInboundMigrationBusy) || time.Now().After(deadline) {
+				return migrationErr
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+	})
+	if migrationErr != nil {
+		return fmt.Errorf("database data was imported, but inbound migration failed: %w", migrationErr)
+	}
+	if err != nil {
+		return fmt.Errorf("reopening PostgreSQL after import failed: %w", err)
+	}
+	return nil
 }
 
 func (s *ServerService) restorePostgresDump(file multipart.File, keepHostSettings bool) error {
@@ -2170,21 +2289,24 @@ func (s *ServerService) restorePostgresDump(file multipart.File, keepHostSetting
 		return err
 	}
 
+	var keptSettings hostBoundSnapshot
+	if keepHostSettings {
+		keptSettings = captureHostBoundSettings()
+	}
+	if err := checkPgDumpRestoreListeners(bin, tempPath, keptSettings); err != nil {
+		return err
+	}
+
 	xrayStopped := true
 	defer func() {
 		if xrayStopped {
-			if errR := s.RestartXrayService(); errR != nil {
+			if errR := s.restartXrayService(XrayOriginDatabaseRestore); errR != nil {
 				logger.Warningf("Failed to restart Xray after DB restore error: %v", errR)
 			}
 		}
 	}()
-	if errStop := s.StopXrayService(); errStop != nil {
+	if errStop := s.stopXrayService(XrayOriginDatabaseRestore); errStop != nil {
 		logger.Warningf("Failed to stop Xray before DB restore: %v", errStop)
-	}
-
-	var keptSettings hostBoundSnapshot
-	if keepHostSettings {
-		keptSettings = captureHostBoundSettings()
 	}
 
 	if errClose := database.CloseDB(); errClose != nil {
@@ -2200,19 +2322,15 @@ func (s *ServerService) restorePostgresDump(file multipart.File, keepHostSetting
 	cmd.Stderr = &stderr
 	runErr := cmd.Run()
 
-	if errInit := database.InitDB(config.GetDBPath()); errInit != nil {
-		return common.NewErrorf("Restore finished but reopening the database failed: %v", errInit)
+	if err := s.reopenPostgresAfterImport(runErr == nil, keptSettings); err != nil {
+		return err
 	}
-	restoreHostBoundSettings(keptSettings)
-
-	s.inboundService.MigrateDB()
 
 	if runErr != nil {
 		return common.NewErrorf("pg_restore failed (database left unchanged): %v: %s", runErr, strings.TrimSpace(stderr.String()))
 	}
-
 	xrayStopped = false
-	if err := s.RestartXrayService(); err != nil {
+	if err := s.restartXrayService(XrayOriginDatabaseRestore); err != nil {
 		return common.NewErrorf("Restored DB but failed to start Xray: %v", err)
 	}
 	return nil
@@ -2247,21 +2365,24 @@ func (s *ServerService) migrateSQLiteIntoPostgres(file multipart.File, isSQLDump
 		return common.NewErrorf("This file cannot be imported: %v", err)
 	}
 
+	var keptSettings hostBoundSnapshot
+	if keepHostSettings {
+		keptSettings = captureHostBoundSettings()
+	}
+	if err := checkSQLiteRestoreListeners(dbPath, keptSettings); err != nil {
+		return err
+	}
+
 	xrayStopped := true
 	defer func() {
 		if xrayStopped {
-			if errR := s.RestartXrayService(); errR != nil {
+			if errR := s.restartXrayService(XrayOriginDatabaseRestore); errR != nil {
 				logger.Warningf("Failed to restart Xray after DB restore error: %v", errR)
 			}
 		}
 	}()
-	if errStop := s.StopXrayService(); errStop != nil {
+	if errStop := s.stopXrayService(XrayOriginDatabaseRestore); errStop != nil {
 		logger.Warningf("Failed to stop Xray before DB restore: %v", errStop)
-	}
-
-	var keptSettings hostBoundSnapshot
-	if keepHostSettings {
-		keptSettings = captureHostBoundSettings()
 	}
 
 	if errClose := database.CloseDB(); errClose != nil {
@@ -2270,20 +2391,14 @@ func (s *ServerService) migrateSQLiteIntoPostgres(file multipart.File, isSQLDump
 
 	migrateErr := database.MigrateData(dbPath, config.GetDBDSN())
 
-	if errInit := database.InitDB(config.GetDBPath()); errInit != nil {
-		return common.NewErrorf("Restore finished but reopening the database failed: %v", errInit)
+	if err := s.reopenPostgresAfterImport(migrateErr == nil, keptSettings); err != nil {
+		return err
 	}
-	if migrateErr == nil {
-		restoreHostBoundSettings(keptSettings)
-	}
-	s.inboundService.MigrateDB()
-
 	if migrateErr != nil {
 		return common.NewErrorf("Importing the SQLite data into PostgreSQL failed: %v; the import runs in a single transaction, so the database was left unchanged", migrateErr)
 	}
-
 	xrayStopped = false
-	if err := s.RestartXrayService(); err != nil {
+	if err := s.restartXrayService(XrayOriginDatabaseRestore); err != nil {
 		return common.NewErrorf("Restored DB but failed to start Xray: %v", err)
 	}
 	return nil
@@ -2397,7 +2512,9 @@ type stagedGeofile struct {
 
 // restartXrayAfterGeofileUpdate is a seam: tests assert that an update which
 // installed nothing also restarted nothing.
-var restartXrayAfterGeofileUpdate = (*ServerService).RestartXrayService
+var restartXrayAfterGeofileUpdate = func(s *ServerService) error {
+	return s.restartXrayService(XrayOriginGeodataUpdate)
+}
 
 func (s *ServerService) UpdateGeofile(fileName string) error {
 	// Strict allowlist check to avoid writing uncontrolled files

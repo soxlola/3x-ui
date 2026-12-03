@@ -237,17 +237,6 @@ func (s *ClientService) List() ([]ClientWithAttachments, error) {
 	return out, nil
 }
 
-func (s *ClientService) HasPendingNode(inboundSvc *InboundService, email string) bool {
-	if strings.TrimSpace(email) == "" {
-		return false
-	}
-	ids, err := s.GetInboundIdsForEmail(nil, email)
-	if err != nil {
-		return false
-	}
-	return inboundSvc.AnyNodePending(ids)
-}
-
 const settingsProbeBytes = 64
 
 // findInboundIdsByClientEmail returns every inbound whose settings.clients[]
@@ -305,7 +294,9 @@ func clientRecordsByEmail(tx *gorm.DB, emails []string) (map[string]*model.Clien
 	var records []model.ClientRecord
 	for _, batch := range chunkStrings(emails, sqlInChunk) {
 		var rows []model.ClientRecord
-		if err := tx.Where("email IN ?", batch).Find(&rows).Error; err != nil {
+		// Scoped transactions can reuse their Statement; clone each chunk so
+		// WHERE clauses from earlier chunks cannot accumulate.
+		if err := tx.Session(&gorm.Session{}).Where("email IN ?", batch).Find(&rows).Error; err != nil {
 			return nil, err
 		}
 		records = append(records, rows...)
