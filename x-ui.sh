@@ -736,6 +736,7 @@ else
     xui_folder="${XUI_MAIN_FOLDER:=/usr/local/x-ui}"
 fi
 xui_service="${XUI_SERVICE:=/etc/systemd/system}"
+ufw_rules_folder="/etc/ufw"
 log_folder="${XUI_LOG_FOLDER:=/var/log/x-ui}"
 mkdir -p "${log_folder}"
 iplimit_log_path="${log_folder}/3xipl.log"
@@ -1128,8 +1129,25 @@ reset_config() {
     restart
 }
 
+# Sets the caller's server_ip. Fails when the input ends: without a terminal, asking again
+# would loop forever.
+prompt_server_ipv4() {
+    local answer
+    while read -rp "请输入你的服务器公网 IPv4 地址：" answer; do
+        answer="${answer// /}"
+        if ip_ssl_ipv4 "$answer"; then
+            server_ip="$answer"
+            return 0
+        fi
+        LOGE "IPv4 地址无效，请重试。"
+    done
+    echo ""
+    LOGE "未提供服务器 IP。"
+    return 1
+}
+
 check_config() {
-    local info=$(${xui_folder}/x-ui setting -show true)
+    local info=$(${xui_folder}/x-ui setting -show)
     if [[ $? != 0 ]]; then
         LOGE "获取当前设置失败，请查看日志"
         show_menu
@@ -1151,7 +1169,7 @@ check_config() {
 
     local existing_webBasePath=$(echo "$info" | grep -Eo 'webBasePath: .+' | awk '{print $2}')
     local existing_port=$(echo "$info" | grep -Eo 'port: .+' | awk '{print $2}')
-    local existing_cert=$(${xui_folder}/x-ui setting -getCert true | grep 'cert:' | awk -F': ' '{print $2}' | tr -d '[:space:]')
+    local existing_cert=$(${xui_folder}/x-ui setting -getCert | grep 'cert:' | awk -F': ' '{print $2}' | tr -d '[:space:]')
     local URL_lists=(
         "https://api4.ipify.org"
         "https://ipv4.icanhazip.com"
@@ -1164,7 +1182,7 @@ check_config() {
     for ip_address in "${URL_lists[@]}"; do
         local response=$(curl -s -w "\n%{http_code}" --max-time 3 "${ip_address}" 2> /dev/null)
         local http_code=$(echo "$response" | tail -n1)
-        local ip_result=$(echo "$response" | head -n-1 | tr -d '[:space:]"')
+        local ip_result=$(echo "$response" | sed '$d' | tr -d '[:space:]"')
         if [[ "${http_code}" == "200" && "${ip_result}" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             server_ip="${ip_result}"
             break
@@ -1173,14 +1191,8 @@ check_config() {
 
     if [[ -z "$server_ip" ]]; then
         echo -e "${yellow}无法从任何服务商自动检测服务器 IP。${plain}"
-        while [[ -z "$server_ip" ]]; do
-            read -rp "请输入你的服务器公网 IPv4 地址：" server_ip
-            server_ip="${server_ip// /}"
-            if [[ ! "$server_ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-                echo -e "${red}IPv4 地址无效，请重试。${plain}"
-                server_ip=""
-            fi
-        done
+        # The settings are still worth showing; only the host in the URL is left to the reader.
+        prompt_server_ipv4 || server_ip="SERVER_IP"
     fi
 
     if [[ -n "$existing_cert" ]]; then
@@ -1783,6 +1795,7 @@ firewall_menu() {
     echo -e "${green}\t5.${plain} ${green}启用${plain}防火墙"
     echo -e "${green}\t6.${plain} ${red}禁用${plain}防火墙"
     echo -e "${green}\t7.${plain} 防火墙状态"
+    echo -e "${green}\t8.${plain} 允许/禁止 Ping (ICMP)"
     echo -e "${green}\t0.${plain} 返回主菜单"
     read -rp "请选择一个选项：" choice
     case "$choice" in
@@ -1815,6 +1828,10 @@ firewall_menu() {
             ;;
         7)
             ufw status verbose
+            firewall_menu
+            ;;
+        8)
+            toggle_ping
             firewall_menu
             ;;
         *)
@@ -1963,6 +1980,73 @@ delete_ports() {
     else
         echo "${red}错误：${plain}选择无效，请输入 1 或 2。" >&2
         exit 1
+    fi
+}
+
+# ufw has no command for ping: the echo-request rules in its before.rules
+# files accept it, so toggling ping flips their target between ACCEPT and DROP.
+ufw_ping_rule() {
+    case "$1" in
+        before.rules) echo "-A ufw-before-input -p icmp --icmp-type echo-request -j" ;;
+        before6.rules) echo "-A ufw6-before-input -p icmpv6 --icmpv6-type echo-request -j" ;;
+    esac
+}
+
+# Prints ACCEPT or DROP for the echo-request rule in the given rules file.
+ufw_ping_target() {
+    local rule
+    rule=$(ufw_ping_rule "$1")
+    grep -E "^${rule} (ACCEPT|DROP)[[:space:]]*$" "${ufw_rules_folder}/$1" 2>/dev/null | head -n 1 | awk '{print $NF}'
+}
+
+toggle_ping() {
+    if ! command -v ufw &>/dev/null || [[ ! -f "${ufw_rules_folder}/before.rules" ]]; then
+        LOGE "ufw 未安装。请先安装防火墙（选项 1）。"
+        return 1
+    fi
+    local current
+    current=$(ufw_ping_target before.rules)
+    if [[ -z "${current}" ]]; then
+        LOGE "在 ${ufw_rules_folder}/before.rules 中未找到 echo-request 规则，未做任何更改。"
+        return 1
+    fi
+
+    local target
+    if [[ "${current}" == "ACCEPT" ]]; then
+        echo "服务器当前会响应 ping。"
+        confirm "在 IPv4 和 IPv6 上禁止 ping（ICMP echo 请求）吗？" "n" || return 0
+        target="DROP"
+    else
+        echo "服务器当前会忽略 ping。"
+        confirm "在 IPv4 和 IPv6 上允许 ping（ICMP echo 请求）吗？" "n" || return 0
+        target="ACCEPT"
+    fi
+
+    local file rule failed=0
+    for file in before.rules before6.rules; do
+        [[ -f "${ufw_rules_folder}/${file}" ]] || continue
+        rule=$(ufw_ping_rule "${file}")
+        sed -i -E "s/^(${rule}) (ACCEPT|DROP)([[:space:]]*)$/\1 ${target}\3/" "${ufw_rules_folder}/${file}"
+        if [[ "$(ufw_ping_target "${file}")" != "${target}" ]]; then
+            LOGE "无法更新 ${ufw_rules_folder}/${file} 中的 echo-request 规则。"
+            failed=1
+        fi
+    done
+
+    # ufw translates its status line, so read it in the C locale.
+    if grep -q "Status: active" <<<"$(LC_ALL=C ufw status)"; then
+        if ! ufw reload; then
+            LOGE "ufw reload 失败。规则文件已更新，但运行中的防火墙仍在使用旧规则。"
+            return 1
+        fi
+    else
+        echo "防火墙当前未启用，此更改将在启用后生效。"
+    fi
+    [[ ${failed} == 0 ]] || return 1
+    if [[ "${target}" == "DROP" ]]; then
+        LOGI "Ping 现已禁止。"
+    else
+        LOGI "Ping 现已允许。"
     fi
 }
 
@@ -2154,7 +2238,7 @@ ssl_cert_issue_main() {
 
                     # If the panel currently serves this domain's cert, clear the stored paths
                     # so it stops loading the now-deleted files, then restart.
-                    local existing_cert=$(${xui_folder}/x-ui setting -getCert true | grep 'cert:' | awk -F': ' '{print $2}' | tr -d '[:space:]')
+                    local existing_cert=$(${xui_folder}/x-ui setting -getCert | grep 'cert:' | awk -F': ' '{print $2}' | tr -d '[:space:]')
                     if [[ "${existing_cert}" == "/root/cert/${domain}/"* ]]; then
                         ${xui_folder}/x-ui cert -reset
                         LOGI "已清除引用 ${domain} 的面板证书路径，正在重启面板。"
@@ -2211,7 +2295,7 @@ ssl_cert_issue_main() {
             fi
             # The panel's configured certificate may live outside /root/cert
             # (e.g. certbot under /etc/letsencrypt) — show it too (#5070).
-            local panel_cert=$(${xui_folder}/x-ui setting -getCert true | grep 'cert:' | awk -F': ' '{print $2}' | tr -d '[:space:]')
+            local panel_cert=$(${xui_folder}/x-ui setting -getCert | grep 'cert:' | awk -F': ' '{print $2}' | tr -d '[:space:]')
             if [[ -n "${panel_cert}" && "${panel_cert}" != /root/cert/* ]]; then
                 echo -e "面板证书（自定义路径）：${panel_cert}"
                 if [[ -f "${panel_cert}" ]] && command -v openssl > /dev/null 2>&1; then
@@ -2302,8 +2386,8 @@ ssl_cert_issue_for_ip() {
     LOGI "正在为服务器 IP 自动生成 SSL 证书……"
     LOGI "使用 Let's Encrypt shortlived 有效期（约 6 天有效，自动续期）"
 
-    local existing_webBasePath=$(${xui_folder}/x-ui setting -show true | grep -Eo 'webBasePath: .+' | awk '{print $2}')
-    local existing_port=$(${xui_folder}/x-ui setting -show true | grep -Eo 'port: .+' | awk '{print $2}')
+    local existing_webBasePath=$(${xui_folder}/x-ui setting -show | grep -Eo 'webBasePath: .+' | awk '{print $2}')
+    local existing_port=$(${xui_folder}/x-ui setting -show | grep -Eo 'port: .+' | awk '{print $2}')
 
     # Get server IP
     local URL_lists=(
@@ -2318,7 +2402,7 @@ ssl_cert_issue_for_ip() {
     for ip_address in "${URL_lists[@]}"; do
         local response=$(curl -s -w "\n%{http_code}" --max-time 3 "${ip_address}" 2> /dev/null)
         local http_code=$(echo "$response" | tail -n1)
-        local ip_result=$(echo "$response" | head -n-1 | tr -d '[:space:]"')
+        local ip_result=$(echo "$response" | sed '$d' | tr -d '[:space:]"')
         if [[ "${http_code}" == "200" ]] && ip_ssl_ipv4 "$ip_result"; then
             server_ip="${ip_result}"
             break
@@ -2334,14 +2418,9 @@ ssl_cert_issue_for_ip() {
         LOGI "无法从任何服务商自动检测服务器 IP。"
     fi
 
-    while [[ -z "$server_ip" ]]; do
-        read -rp "请输入你的服务器公网 IPv4 地址：" server_ip
-        server_ip="${server_ip// /}"
-        if ! ip_ssl_ipv4 "$server_ip"; then
-            LOGE "IPv4 地址无效，请重试。"
-            server_ip=""
-        fi
-    done
+    if [[ -z "$server_ip" ]]; then
+        prompt_server_ipv4 || return 1
+    fi
 
     LOGI "正在为服务器 IP ${server_ip} 申请证书"
 
@@ -2463,8 +2542,8 @@ ssl_cert_issue_for_ip() {
 }
 
 ssl_cert_issue() {
-    local existing_webBasePath=$(${xui_folder}/x-ui setting -show true | grep -Eo 'webBasePath: .+' | awk '{print $2}')
-    local existing_port=$(${xui_folder}/x-ui setting -show true | grep -Eo 'port: .+' | awk '{print $2}')
+    local existing_webBasePath=$(${xui_folder}/x-ui setting -show | grep -Eo 'webBasePath: .+' | awk '{print $2}')
+    local existing_port=$(${xui_folder}/x-ui setting -show | grep -Eo 'port: .+' | awk '{print $2}')
     # check for acme.sh first
     if ! command -v ~/.acme.sh/acme.sh &> /dev/null; then
         echo "未找到 acme.sh，我们将安装它"
@@ -2679,8 +2758,8 @@ ssl_cert_issue() {
 }
 
 ssl_cert_issue_CF() {
-    local existing_webBasePath=$(${xui_folder}/x-ui setting -show true | grep -Eo 'webBasePath: .+' | awk '{print $2}')
-    local existing_port=$(${xui_folder}/x-ui setting -show true | grep -Eo 'port: .+' | awk '{print $2}')
+    local existing_webBasePath=$(${xui_folder}/x-ui setting -show | grep -Eo 'webBasePath: .+' | awk '{print $2}')
+    local existing_port=$(${xui_folder}/x-ui setting -show | grep -Eo 'port: .+' | awk '{print $2}')
     LOGI "****** 使用说明 ******"
     LOGI "请按以下步骤完成操作："
     LOGI "1. Cloudflare API Token（推荐，权限范围为 Zone:DNS:Edit）或 Global API Key + 注册邮箱。"
@@ -3497,7 +3576,7 @@ EOF
     ssh_ports=$(grep -oP '^[[:space:]]*Port[[:space:]]+\K[0-9]+' /etc/ssh/sshd_config 2>/dev/null | paste -sd, -)
     [[ -z "${ssh_ports}" ]] && ssh_ports="22"
     local panel_port
-    panel_port=$(${xui_folder}/x-ui setting -show true 2>/dev/null | grep -Eo 'port: .+' | awk '{print $2}')
+    panel_port=$(${xui_folder}/x-ui setting -show 2>/dev/null | grep -Eo 'port: .+' | awk '{print $2}')
     local exempt_ports="${ssh_ports}"
     [[ -n "${panel_port}" ]] && exempt_ports="${exempt_ports},${panel_port}"
 
@@ -3570,7 +3649,7 @@ SSH_port_forwarding() {
     for ip_address in "${URL_lists[@]}"; do
         local response=$(curl -s -w "\n%{http_code}" --max-time 3 "${ip_address}" 2> /dev/null)
         local http_code=$(echo "$response" | tail -n1)
-        local ip_result=$(echo "$response" | head -n-1 | tr -d '[:space:]"')
+        local ip_result=$(echo "$response" | sed '$d' | tr -d '[:space:]"')
         if [[ "${http_code}" == "200" && "${ip_result}" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             server_ip="${ip_result}"
             break
@@ -3579,21 +3658,14 @@ SSH_port_forwarding() {
 
     if [[ -z "$server_ip" ]]; then
         echo -e "${yellow}无法从任何服务商自动检测服务器 IP。${plain}"
-        while [[ -z "$server_ip" ]]; do
-            read -rp "请输入你的服务器公网 IPv4 地址：" server_ip
-            server_ip="${server_ip// /}"
-            if [[ ! "$server_ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-                echo -e "${red}IPv4 地址无效，请重试。${plain}"
-                server_ip=""
-            fi
-        done
+        prompt_server_ipv4 || return 1
     fi
 
-    local existing_webBasePath=$(${xui_folder}/x-ui setting -show true | grep -Eo 'webBasePath: .+' | awk '{print $2}')
-    local existing_port=$(${xui_folder}/x-ui setting -show true | grep -Eo 'port: .+' | awk '{print $2}')
-    local existing_listenIP=$(${xui_folder}/x-ui setting -getListen true | grep -Eo 'listenIP: .+' | awk '{print $2}')
-    local existing_cert=$(${xui_folder}/x-ui setting -getCert true | grep -Eo 'cert: .+' | awk '{print $2}')
-    local existing_key=$(${xui_folder}/x-ui setting -getCert true | grep -Eo 'key: .+' | awk '{print $2}')
+    local existing_webBasePath=$(${xui_folder}/x-ui setting -show | grep -Eo 'webBasePath: .+' | awk '{print $2}')
+    local existing_port=$(${xui_folder}/x-ui setting -show | grep -Eo 'port: .+' | awk '{print $2}')
+    local existing_listenIP=$(${xui_folder}/x-ui setting -getListen | grep -Eo 'listenIP: .+' | awk '{print $2}')
+    local existing_cert=$(${xui_folder}/x-ui setting -getCert | grep -Eo 'cert: .+' | awk '{print $2}')
+    local existing_key=$(${xui_folder}/x-ui setting -getCert | grep -Eo 'key: .+' | awk '{print $2}')
 
     local config_listenIP=""
     local listen_choice=""
